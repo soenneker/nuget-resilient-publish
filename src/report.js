@@ -25,9 +25,13 @@ async function report(items, durationMs, failure, env, dependencies, redact, inf
     const html = value => redact(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
       .replace(/[|`\[\]*_~\\]/g, char => `&#${char.charCodeAt(0)};`).replace(/[\x00-\x1f\x7f]/g, ' ');
     const rows = results.map(item => `| ${html(item.file)} | ${item.kind} | ${item.status} | ${item.attempts} | ${item.sizeBytes} | ${(item.durationMs / 1000).toFixed(2)} | ${html(item.reason || '')} | ${html(item.error || '')} |`);
+    const seconds = ms => ms === undefined ? '—' : (ms / 1000).toFixed(2);
+    const attempts = results.flatMap(item => (item.attemptDetails || []).map(detail =>
+      `| ${html(item.file)} | ${detail.attempt} | ${seconds(detail.uploadMs)} | ${seconds(detail.responseWaitMs)} | ${html(detail.reason)} |`));
     try {
       await (dependencies.appendSummary || appendFile)(env.GITHUB_STEP_SUMMARY,
-        `\n### NuGet publishing${failure ? ' — failed' : ''}\n\n${results.length} artifacts; ${(durationMs / 1000).toFixed(2)} seconds elapsed.\n\n| Artifact | Type | Result | Attempts | Bytes | Seconds | Last response | Detail |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n${rows.join('\n')}\n\nAccepted uploads may still be undergoing server validation. Symbol processing is not confirmation of availability.\n`);
+        `\n### NuGet publishing${failure ? ' — failed' : ''}\n\n${results.length} artifacts; ${(durationMs / 1000).toFixed(2)} seconds elapsed.\n\n| Artifact | Type | Result | Attempts | Bytes | Seconds | Last response | Detail |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n${rows.join('\n')}\n\nAccepted uploads may still be undergoing server validation. Symbol processing is not confirmation of availability.\n` +
+        (attempts.length ? `\n| Artifact | Attempt | Upload (s) | Wait for headers (s) | Outcome |\n| --- | --- | --- | --- | --- |\n${attempts.join('\n')}\n` : ''));
     } catch { info('Unable to write the job summary; publishing results are unchanged.'); }
   }
   return outputFailure;

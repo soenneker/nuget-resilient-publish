@@ -86,17 +86,46 @@ async function requestCore(url, makeOptions, context, { json = false, item } = {
     let response;
     let body;
     let diagnosticMessage;
+    let sharedDelay;
+    let cooldownError;
     const secrets = [config.apiKey].filter(Boolean);
     const attemptSignal = AbortSignal.any([signal, controller.signal]);
     let failure;
     let phase = 'connection';
     const label = item ? item.file : 'Service index';
     let bytesSent = 0;
+    let uploadStarted, responseStarted, headersReceived;
+    const responseTimeout = config.responseTimeout ?? 120000;
+    const onPhase = value => {
+      phase = value;
+      if (value === 'upload') uploadStarted ??= now();
+      if (value === 'response') responseStarted ??= now();
+    };
     info(label + ': attempt ' + (attempt + 1) + '/' + (config.retries + 1) + ' starting (timeout ' + timeout + 'ms).');
-    const progressTimer = item && setInterval(() => info(label + ': phase ' + phase + '; ' + bytesSent + '/' + (options.headers?.['Content-Length'] || '?') + ' request bytes sent by client; ' + Math.max(0, now() - started) + 'ms elapsed; attempt timeout ' + timeout + 'ms.'), 15000);
+    const progressTimer = item && setInterval(() => {
+      if (responseStarted !== undefined && headersReceived === undefined) {
+        const deadline = Math.min(started + timeout, responseStarted + responseTimeout);
+        info(`${label}: waiting for response headers; ${Math.max(0, now() - responseStarted)}ms elapsed; ${Math.max(0, deadline - now())}ms remaining in this request.`);
+      } else {
+        info(`${label}: phase ${phase}; ${bytesSent}/${options.headers?.['Content-Length'] || '?'} request bytes sent by client; attempt timeout ${timeout}ms.`);
+      }
+    }, 15000);
     if (item) item.attempts++;
     try {
-      response = await fetchImpl(url, { ...options, redirect: 'manual', onPhase: value => { phase = value; }, onProgress: value => { bytesSent = value; }, connectTimeout: config.connectTimeout ?? 10000, uploadIdleTimeout: config.uploadIdleTimeout ?? 60000, responseTimeout: config.responseTimeout ?? 120000, signal: attemptSignal });
+      response = await fetchImpl(url, { ...options, redirect: 'manual', onPhase, onProgress: value => { bytesSent = value; }, connectTimeout: config.connectTimeout ?? 10000, uploadIdleTimeout: config.uploadIdleTimeout ?? 60000, responseTimeout, signal: attemptSignal });
+      headersReceived = now();
+      const retryAfter = response.headers?.get('retry-after');
+      const cooldown = response.status === 429 ? control : response.status === 503 && retryAfter ? context.gate : undefined;
+      if (cooldown) {
+        try {
+          sharedDelay = retryDelay(retryAfter, attempt, context.random, headersReceived);
+          cooldown.throttle(sharedDelay);
+        } catch (error) {
+          error.stop = true;
+          if (control) { control.failure ||= error; control.stopped = true; }
+          cooldownError = error;
+        }
+      }
       if (json && response.ok) body = await response.text();
       else if (!response.ok && config.logResponses) {
         const diagnosticController = new AbortController();
@@ -114,7 +143,11 @@ async function requestCore(url, makeOptions, context, { json = false, item } = {
     finally { clearTimeout(timer); clearInterval(progressTimer); }
     if (signal.aborted) failure = { reason: 'canceled', retryable: false };
     const reason = failure?.reason || `HTTP ${response.status}`;
-    const durationMs = Math.max(0, now() - started);
+    const finished = now();
+    const durationMs = Math.max(0, finished - started);
+    const timings = {};
+    if (uploadStarted !== undefined) timings.uploadMs = Math.max(0, (responseStarted ?? headersReceived ?? finished) - uploadStarted);
+    if (responseStarted !== undefined) timings.responseWaitMs = Math.max(0, (headersReceived ?? finished) - responseStarted);
     info(`${label}: attempt ${attempt + 1}/${config.retries + 1} completed in ${durationMs}ms (${reason}).`);
     if (config.logResponses && response && !response.ok) {
       const details = { httpStatus: response.status, ...responseHeaders(response, secrets), ...(diagnosticMessage || { bodyStatus: 'unavailable' }) };
@@ -123,7 +156,7 @@ async function requestCore(url, makeOptions, context, { json = false, item } = {
     if (item) {
       item.reason = reason;
       item.httpStatus = failure ? undefined : response.status;
-      (item.attemptDetails ||= []).push({ attempt: attempt + 1, durationMs: Math.max(0, now() - started), reason, bytesSent, timeoutMs: timeout,
+      (item.attemptDetails ||= []).push({ attempt: attempt + 1, durationMs, ...timings, reason, bytesSent, timeoutMs: timeout,
         ...(!failure ? { httpStatus: response.status } : {}) });
     }
     if (signal.aborted) throw new Error('Publishing canceled or total time limit reached.');
@@ -134,12 +167,7 @@ async function requestCore(url, makeOptions, context, { json = false, item } = {
     }
     if (!failure && response.status === 409 && item && config.skipDuplicate)
       return item.kind === 'symbols' ? 'processing' : 'duplicate';
-    let responseDelay;
-    if (!failure && response.status === 503 && response.headers.get('retry-after') && context.gate) {
-      try { responseDelay = retryDelay(response.headers.get('retry-after'), attempt, context.random, now()); }
-      catch (error) { error.stop = true; if (control) { control.stopped = true; control.failure ||= error; } throw error; }
-      context.gate.throttle(responseDelay);
-    }
+    if (cooldownError) throw cooldownError;
     const retryable = failure ? failure.retryable : [408, 429, 500, 502, 503, 504].includes(response.status)
       || (response.status === 404 && item?.kind === 'symbols' && item.parentAccepted);
     if (!retryable || attempt === config.retries) {
@@ -155,13 +183,12 @@ async function requestCore(url, makeOptions, context, { json = false, item } = {
       throw error;
     }
     let delay;
-    try { delay = responseDelay ?? retryDelay(failure ? null : response.headers.get('retry-after'), attempt, context.random, now()); }
+    try { delay = sharedDelay === undefined ? retryDelay(failure ? null : response.headers.get('retry-after'), attempt, context.random, now())
+      : Math.max(0, headersReceived + sharedDelay - now()); }
     catch (error) { error.stop = true; if (control) { control.stopped = true; control.failure ||= error; } throw error; }
     if (item) item.attemptDetails.at(-1).retryDelayMs = delay;
     info(`${item ? item.file + ': ' : ''}Retry ${attempt + 1}/${config.retries} waiting ${Math.ceil(delay)}ms... (${reason}).`);
-    if (!failure && response.status === 429 && control) control.throttle(delay);
-    else if (!failure && response.status === 503 && response.headers.get('retry-after') && context.gate) context.gate.throttle(delay);
-    else {
+    if (sharedDelay === undefined) {
       try { await wait(delay, control?.waitSignal || signal); }
       catch { throw new Error('Publishing canceled or total time limit reached.'); }
     }

@@ -28,6 +28,24 @@ test('per-attempt timer aborts hanging request and retries within the configured
   assert.equal(calls, 2);
 });
 
+for (const status of [429, 503]) test(`HTTP ${status} starts the shared cooldown before reading diagnostics`, async () => {
+  const events = [];
+  let clock = 0;
+  let calls = 0;
+  const gate = { acquire: async () => false, ready: async () => {}, settle() {},
+    throttle: ms => events.push(['endpoint', ms]) };
+  const item = { kind: 'package', file: 'A.nupkg', attempts: 0 };
+  const ctx = context({ config: { retries: 1, timeout: 600000, logResponses: true }, now: () => clock,
+    control: { endpoint: () => gate, ready: async () => {}, throttle: ms => events.push(['batch', ms]) },
+    fetch: async () => ++calls === 1 ? {
+      status, ok: false, headers: new Headers({ 'retry-after': '5', 'content-type': 'text/plain' }),
+      text: async () => { events.push(['diagnostics']); clock += 1000; return 'Busy'; }
+    } : new Response(null, { status: 201 }) });
+  assert.equal(await request('https://feed.example', async () => ({}), ctx, { item }), 'pushed');
+  assert.deepEqual(events, [[status === 429 ? 'batch' : 'endpoint', 5000], ['diagnostics']]);
+  assert.equal(item.attemptDetails[0].retryDelayMs, 4000);
+});
+
 test('index body read is covered by per-attempt timeout', async () => {
   const ctx = context({ fetch: async (url, options) => ({ ok: true, text: () => new Promise((resolve, reject) => {
     options.signal.addEventListener('abort', () => reject(new Error('body stalled')), { once: true });
