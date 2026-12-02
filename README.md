@@ -21,7 +21,7 @@ steps:
 
   - name: Publish packages and symbols
     id: publish
-    uses: soenneker/nuget-resilient-publish@v1
+    uses: soenneker/nuget-resilient-publish@v5
     with:
       api-key: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
       packages: artifacts/*.nupkg
@@ -72,7 +72,7 @@ Boolean inputs accept `true` or `false`. Quote numeric and boolean values in wor
 For a multi-package release, supply the full expected package list. For example, a three-package release could use:
 
 ```yaml
-- uses: soenneker/nuget-resilient-publish@v1
+- uses: soenneker/nuget-resilient-publish@v5
   with:
     api-key: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
     packages: artifacts/*.nupkg
@@ -90,7 +90,7 @@ Required entries validate selected **filenames**, not the ID/version embedded in
 To retry symbols alone after a partially successful run:
 
 ```yaml
-- uses: soenneker/nuget-resilient-publish@v1
+- uses: soenneker/nuget-resilient-publish@v5
   with:
     api-key: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
     packages: artifacts/*.snupkg
